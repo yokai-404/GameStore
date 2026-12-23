@@ -68,15 +68,229 @@ class OperationService
     }
 
     /** Аренда: расход магазина без товаров. */
-    public function payRent(Store $store, int $amount, ?string $note = null): Operation
+    public function payRent(Store $store, int $amount, ?string $note = null, string $source = Operation::SOURCE_PLAYER): Operation
     {
-        $this->assertPositive($amount, 'Сумма аренды');
+        return $this->charge($store, $amount, Operation::TYPE_RENT, 'Сумма аренды', 'оплаты аренды', $note, $source);
+    }
 
-        return DB::transaction(function () use ($store, $amount, $note) {
+    /** Расширение: расход магазина без товаров (переход на новый этап, открытие точки). */
+    public function expand(Store $store, int $cost, ?string $note = null): Operation
+    {
+        return $this->charge($store, $cost, Operation::TYPE_EXPANSION, 'Стоимость расширения', 'расширения', $note, Operation::SOURCE_PLAYER);
+    }
+
+    /**
+     * Перевод денег между магазинами одной игры. Это не выручка и не расход:
+     * в журнале две записи (списание и зачисление), в сумме по игре они дают ноль.
+     *
+     * @return array{out: Operation, in: Operation}
+     */
+    public function transfer(Store $from, Store $to, int $amount, ?string $note = null): array
+    {
+        $this->assertPositive($amount, 'Сумма перевода');
+
+        if ($from->id === $to->id) {
+            throw new InvalidOperationException('Нельзя переводить деньги в тот же магазин.');
+        }
+
+        if ($from->game_id !== $to->game_id) {
+            throw new InvalidOperationException('Магазины относятся к разным играм.');
+        }
+
+        return DB::transaction(function () use ($from, $to, $amount, $note) {
+            // блокируем оба магазина в порядке id, чтобы не было взаимных блокировок
+            $stores = Store::query()
+                ->whereIn('id', [$from->id, $to->id])
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            $src = $stores[$from->id];
+            $dst = $stores[$to->id];
+
+            if ($src->cash < $amount) {
+                throw new InsufficientFundsException($amount, $src->cash, 'перевода');
+            }
+
+            $day = (int) Game::query()->whereKey($src->game_id)->value('current_day');
+            $suffix = $note ? ': '.$note : '';
+
+            $src->cash -= $amount;
+            $src->save();
+            $dst->cash += $amount;
+            $dst->save();
+
+            $out = Operation::create([
+                'game_id' => $src->game_id,
+                'store_id' => $src->id,
+                'type' => Operation::TYPE_TRANSFER,
+                'game_day' => $day,
+                'cash_delta' => -$amount,
+                'cash_after' => $src->cash,
+                'owner_delta' => 0,
+                'source' => Operation::SOURCE_PLAYER,
+                'note' => 'Перевод в «'.$dst->name.'»'.$suffix,
+            ]);
+
+            $in = Operation::create([
+                'game_id' => $dst->game_id,
+                'store_id' => $dst->id,
+                'type' => Operation::TYPE_TRANSFER,
+                'game_day' => $day,
+                'cash_delta' => $amount,
+                'cash_after' => $dst->cash,
+                'owner_delta' => 0,
+                'source' => Operation::SOURCE_PLAYER,
+                'note' => 'Перевод из «'.$src->name.'»'.$suffix,
+            ]);
+
+            $from->refresh();
+            $to->refresh();
+
+            return ['out' => $out, 'in' => $in];
+        });
+    }
+
+    /**
+     * Пакетная продажа для симуляции: каждая корзина = отдельная операция продажи.
+     * Покупатель берёт то, что есть на складе; недостающее считается упущенным спросом.
+     * Товар, которого нет, не продаётся никогда. Всё в одной транзакции, записи в журнал вставляются пачками.
+     *
+     * @param  array<int, array<int,int>>  $baskets  список корзин [product_id => желаемое количество]
+     * @return array{operations:int, revenue:int, sold:array<int,int>, lost:array<int,int>}
+     */
+    public function sellBatch(Store $store, array $baskets, string $source = Operation::SOURCE_SIMULATION): array
+    {
+        if (! in_array($source, Operation::SOURCES, true)) {
+            throw new InvalidOperationException('Неизвестный источник операции.');
+        }
+
+        return DB::transaction(function () use ($store, $baskets, $source) {
+            $locked = $this->lockStore($store);
+            $day = (int) Game::query()->whereKey($locked->game_id)->value('current_day');
+
+            $stocks = Stock::query()->where('store_id', $locked->id)->lockForUpdate()->get()->keyBy('product_id');
+            $qty = $stocks->map->quantity->all();
+
+            $cash = $locked->cash;
+            $operations = 0;
+            $revenue = 0;
+            $sold = [];
+            $lost = [];
+            $itemRows = [];
+            $now = now();
+
+            foreach ($baskets as $basket) {
+                $lines = [];
+
+                foreach ($basket as $productId => $wanted) {
+                    $wanted = (int) $wanted;
+
+                    if ($wanted <= 0) {
+                        continue;
+                    }
+
+                    $take = min($wanted, $qty[$productId] ?? 0);
+
+                    if ($take < $wanted) {
+                        $lost[$productId] = ($lost[$productId] ?? 0) + ($wanted - $take);
+                    }
+
+                    if ($take > 0) {
+                        $lines[$productId] = $take;
+                    }
+                }
+
+                if ($lines === []) {
+                    continue; // покупатель ушёл ни с чем, операции нет
+                }
+
+                $total = 0;
+                foreach ($lines as $productId => $take) {
+                    $total += $stocks[$productId]->sale_price * $take;
+                }
+
+                $cash += $total;
+
+                $operationId = DB::table('operations')->insertGetId([
+                    'game_id' => $locked->game_id,
+                    'store_id' => $locked->id,
+                    'type' => Operation::TYPE_SALE,
+                    'game_day' => $day,
+                    'cash_delta' => $total,
+                    'cash_after' => $cash,
+                    'owner_delta' => 0,
+                    'source' => $source,
+                    'note' => null,
+                    'created_at' => $now,
+                ]);
+
+                foreach ($lines as $productId => $take) {
+                    $qty[$productId] -= $take;
+                    $price = $stocks[$productId]->sale_price;
+
+                    $itemRows[] = [
+                        'operation_id' => $operationId,
+                        'product_id' => $productId,
+                        'quantity' => $take,
+                        'unit_price' => $price,
+                        'line_total' => $price * $take,
+                        'stock_delta' => -$take,
+                        'stock_after' => $qty[$productId],
+                    ];
+
+                    $sold[$productId] = ($sold[$productId] ?? 0) + $take;
+                }
+
+                $operations++;
+                $revenue += $total;
+
+                if (count($itemRows) >= 100) {
+                    DB::table('operation_items')->insert($itemRows);
+                    $itemRows = [];
+                }
+            }
+
+            if ($itemRows !== []) {
+                DB::table('operation_items')->insert($itemRows);
+            }
+
+            foreach ($sold as $productId => $take) {
+                Stock::query()->whereKey($stocks[$productId]->id)->update([
+                    'quantity' => $qty[$productId],
+                    'updated_at' => $now,
+                ]);
+            }
+
+            $locked->cash = $cash;
+            $locked->save();
+
+            $store->refresh();
+
+            return [
+                'operations' => $operations,
+                'revenue' => $revenue,
+                'sold' => $sold,
+                'lost' => $lost,
+            ];
+        });
+    }
+
+    /** Общий расход магазина без товаров (аренда, расширение). */
+    private function charge(Store $store, int $amount, string $type, string $label, string $purpose, ?string $note, string $source): Operation
+    {
+        if (! in_array($source, Operation::SOURCES, true)) {
+            throw new InvalidOperationException('Неизвестный источник операции.');
+        }
+
+        $this->assertPositive($amount, $label);
+
+        return DB::transaction(function () use ($store, $amount, $type, $purpose, $note, $source) {
             $locked = $this->lockStore($store);
 
             if ($locked->cash < $amount) {
-                throw new InsufficientFundsException($amount, $locked->cash, 'оплаты аренды');
+                throw new InsufficientFundsException($amount, $locked->cash, $purpose);
             }
 
             $game = Game::query()->findOrFail($locked->game_id);
@@ -87,12 +301,12 @@ class OperationService
             $operation = Operation::create([
                 'game_id' => $game->id,
                 'store_id' => $locked->id,
-                'type' => Operation::TYPE_RENT,
+                'type' => $type,
                 'game_day' => $game->current_day,
                 'cash_delta' => -$amount,
                 'cash_after' => $locked->cash,
                 'owner_delta' => 0,
-                'source' => Operation::SOURCE_PLAYER,
+                'source' => $source,
                 'note' => $note,
             ]);
 

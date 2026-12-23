@@ -15,6 +15,7 @@ class OperationResource extends JsonResource
         'withdrawal' => 'Вывод себе',
         'rent' => 'Аренда',
         'expansion' => 'Расширение',
+        'transfer' => 'Перевод',
     ];
 
     public function toArray(Request $request): array

@@ -23,6 +23,7 @@ class OperationIndexRequest extends FormRequest
                 Operation::TYPE_WITHDRAWAL,
                 Operation::TYPE_RENT,
                 Operation::TYPE_EXPANSION,
+                Operation::TYPE_TRANSFER,
             ])],
             'source' => ['nullable', Rule::in(Operation::SOURCES)],
             'from_day' => ['nullable', 'integer', 'min:1'],

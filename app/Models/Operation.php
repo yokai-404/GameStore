@@ -16,6 +16,7 @@ class Operation extends Model
     public const TYPE_WITHDRAWAL = 'withdrawal';
     public const TYPE_RENT = 'rent';
     public const TYPE_EXPANSION = 'expansion';
+    public const TYPE_TRANSFER = 'transfer';
 
     public const SOURCE_PLAYER = 'player';
     public const SOURCE_AUTO = 'auto';
