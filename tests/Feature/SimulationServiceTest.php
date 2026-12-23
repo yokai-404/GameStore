@@ -12,6 +12,7 @@ use App\Services\ReportService;
 use App\Services\SimulationService;
 use Database\Seeders\GameSeeder;
 use Illuminate\Support\Facades\DB;
+use App\Exceptions\GameRuleException;
 
 beforeEach(function () {
     $this->seed(GameSeeder::class);
@@ -124,11 +125,19 @@ it('запрещает недопустимое число дней', function (
 
 it('большой поток: 60 дней с пополнением склада, итоги сходятся', function () {
     for ($round = 0; $round < 6; $round++) {
-        stockUp($this, 40);
+        // пополняем склад на то, что позволяют деньги: по каждому товару отдельно
+        foreach (Product::where('unlock_stage', 'kiosk')->get() as $p) {
+            try {
+                $this->ops->purchase($this->store, [[$p->id, 30]]);
+            } catch (GameRuleException) {
+                // не хватило денег на этот товар: пропускаем
+            }
+        }
+
         $this->sim->simulate($this->game->fresh(), 10, 100 + $round);
+
         // забираем часть денег себе, чтобы проверить и вывод в потоке
-        $cash = $this->store->fresh()->cash;
-        if ($cash > 200_000) {
+        if ($this->store->fresh()->cash > 200_000) {
             $this->ops->withdraw($this->store, 100_000);
         }
     }

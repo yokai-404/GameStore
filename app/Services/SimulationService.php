@@ -14,19 +14,22 @@ use Random\Engine\Mt19937;
 use Random\Randomizer;
 
 /**
- * Симулятор игровых дней. За каждый день, для каждого магазина:
- *  1. считается дневной спрос на товар (базовый × случайный коэффициент);
- *  2. спрос раскладывается по покупателям (корзины по 1–3 единицы);
- *  3. каждый покупатель = отдельная операция продажи; чего нет на складе, то упущенный спрос;
- *  4. в конце дня списывается аренда, если хватает денег;
- *  5. результаты дня пишутся в daily_stats.
+ * Симулятор игровых дней. За каждый день:
+ *  1. утром срабатывают правила автоматизации закупок;
+ *  2. для каждого магазина считается дневной спрос: базовый × случайный коэффициент × адаптивный коэффициент;
+ *  3. спрос раскладывается по покупателям (корзины по 1–3 единицы);
+ *  4. каждый покупатель = отдельная операция продажи; чего нет на складе, то упущенный спрос;
+ *  5. в конце дня списывается аренда, если хватает денег;
+ *  6. результаты дня пишутся в daily_stats и по ним обновляется адаптация спроса.
  * Один и тот же seed на одинаковом состоянии даёт одинаковый результат.
- * Закупки симулятор не делает: склад пополняет игрок (позже и автоматизация).
  */
 class SimulationService
 {
-    public function __construct(private readonly OperationService $operations)
-    {
+    public function __construct(
+        private readonly OperationService $operations,
+        private readonly AutomationService $automation,
+        private readonly AdaptationService $adaptation,
+    ) {
     }
 
     public function simulate(Game $game, int $days, ?int $seed = null): array
@@ -46,15 +49,35 @@ class SimulationService
         $game = Game::query()->findOrFail($game->id);
 
         [$basketMin, $basketMax] = config('game.simulation.basket_size');
+        $initialPermille = (int) config('game.adaptation.initial_permille');
 
         $fromDay = $game->current_day;
         $perDay = [];
-        $totals = ['sales' => 0, 'revenue' => 0, 'units_sold' => 0, 'units_lost' => 0, 'rent_paid' => 0, 'rent_skipped_days' => 0];
+        $totals = [
+            'sales' => 0, 'revenue' => 0, 'units_sold' => 0, 'units_lost' => 0,
+            'rent_paid' => 0, 'rent_skipped_days' => 0,
+            'auto_orders' => 0, 'auto_skipped' => 0, 'auto_spent' => 0,
+            'adaptation_updates' => 0,
+        ];
 
         for ($i = 0; $i < $days; $i++) {
             $day = $game->current_day;
-            $row = ['day' => $day, 'sales' => 0, 'revenue' => 0, 'units_sold' => 0, 'units_lost' => 0, 'rent_paid' => 0];
+            $row = [
+                'day' => $day, 'sales' => 0, 'revenue' => 0, 'units_sold' => 0, 'units_lost' => 0,
+                'rent_paid' => 0, 'auto_orders' => 0, 'auto_spent' => 0,
+            ];
             $statRows = [];
+
+            // 1. автоматизация закупок (утром, до прихода покупателей)
+            $auto = $this->automation->runForGame($game, $day);
+            $row['auto_orders'] = $auto['ordered'];
+            $row['auto_spent'] = $auto['spent'];
+            $totals['auto_orders'] += $auto['ordered'];
+            $totals['auto_skipped'] += $auto['skipped_funds'] + $auto['failed'];
+            $totals['auto_spent'] += $auto['spent'];
+
+            // коэффициенты адаптации на сегодня (обновлялись по итогам вчерашнего дня)
+            $multipliers = $this->adaptation->multipliers($game);
 
             foreach ($game->stores()->orderBy('id')->get() as $store) {
                 $stocks = Stock::query()->where('store_id', $store->id)->with('product')->orderBy('product_id')->get();
@@ -63,7 +86,8 @@ class SimulationService
                 $units = [];
 
                 foreach ($stocks as $stock) {
-                    $d = $this->demandFor($stock->product, $rng);
+                    $permille = $multipliers[$store->id][$stock->product_id] ?? $initialPermille;
+                    $d = $this->demandFor($stock->product, $permille, $rng);
                     $demand[$stock->product_id] = $d;
 
                     for ($k = 0; $k < $d; $k++) {
@@ -112,6 +136,9 @@ class SimulationService
                 DB::table('daily_stats')->upsert($chunk, ['store_id', 'product_id', 'game_day'], ['demand', 'sold', 'lost']);
             }
 
+            // адаптация учится на итогах дня и влияет только на следующие дни
+            $totals['adaptation_updates'] += $this->adaptation->learn($game, $day, $statRows);
+
             $game->update(['current_day' => $day + 1]);
 
             $row['cash'] = (int) Store::query()->where('game_id', $game->id)->sum('cash');
@@ -132,17 +159,18 @@ class SimulationService
             'formatted' => [
                 'revenue' => Money::format($totals['revenue']),
                 'rent_paid' => Money::format($totals['rent_paid']),
+                'auto_spent' => Money::format($totals['auto_spent']),
             ],
             'per_day' => $perDay,
         ];
     }
 
-    /** Дневной спрос на товар. Сюда позже добавится адаптивный множитель. */
-    private function demandFor(Product $product, Randomizer $rng): int
+    /** Дневной спрос на товар: базовый × шум (70–130 %) × адаптивный коэффициент (промилле). */
+    private function demandFor(Product $product, int $permille, Randomizer $rng): int
     {
         [$lo, $hi] = config('game.simulation.demand_noise_percent');
 
-        return max(0, (int) round($product->base_demand * $rng->getInt($lo, $hi) / 100));
+        return max(0, (int) round($product->base_demand * $rng->getInt($lo, $hi) * $permille / 100_000));
     }
 
     /**
