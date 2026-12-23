@@ -18,6 +18,12 @@ class Game extends Model
         ];
     }
 
+    /** Одиночная игра: текущая игра это последняя созданная. */
+    public static function current(): self
+    {
+        return static::query()->latest('id')->firstOrFail();
+    }
+
     public function stores(): HasMany
     {
         return $this->hasMany(Store::class);
